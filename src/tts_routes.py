@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from typing import Annotated
 
@@ -14,6 +15,9 @@ from src.usage import report_usage_event_task
 
 router = APIRouter(tags=["Audio"])
 tts_manager = TTSModelManager()
+# cuBLAS handles are per-thread and allocate VRAM on first use: one fixed thread creates them
+# once, while a fresh pool thread can fail with CUBLAS_STATUS_ALLOC_FAILED on a full GPU.
+_tts_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
 
 # Register audio model configs at import
 for _model_id, _model_config in config.MODEL_CONFIGS.items():
@@ -100,7 +104,7 @@ async def create_speech(
 
     loop = asyncio.get_running_loop()
     try:
-        wav_bytes = await loop.run_in_executor(None, _blocking)
+        wav_bytes = await loop.run_in_executor(_tts_executor, _blocking)
     except Exception as e:
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail=f"TTS synthesis failed: {e!s}")
 

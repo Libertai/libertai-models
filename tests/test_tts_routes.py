@@ -73,3 +73,26 @@ def test_usage_report_carries_x402_payment(client, monkeypatch):
     assert usage.payment_payload == "sig"
     assert usage.payment_requirements == '{"scheme":"exact"}'
     assert usage.input_tokens == 5
+
+
+def test_synthesis_always_runs_on_the_same_thread(client, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    threads = set()
+
+    def _synth(*args):
+        threads.add(threading.get_ident())
+        time.sleep(0.05)
+        return b"RIFF"
+
+    monkeypatch.setattr(tts_routes, "report_usage_event_task", lambda usage: None)
+    monkeypatch.setattr(tts_routes.tts_manager, "acquire", lambda model: (None, threading.Lock()))
+    monkeypatch.setattr(tts_routes.tts_manager, "release", lambda model: None)
+    monkeypatch.setattr(tts_routes, "synthesize_wav", _synth)
+
+    with ThreadPoolExecutor(8) as pool:
+        codes = list(pool.map(lambda _: _post(client, {"model": "kokoro", "input": "hello"}).status_code, range(8)))
+    assert codes == [200] * 8
+    assert len(threads) == 1
