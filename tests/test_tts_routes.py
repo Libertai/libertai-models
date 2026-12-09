@@ -41,10 +41,29 @@ def test_rejects_empty_input(client):
     assert r.status_code == 400
 
 
-def test_rejects_non_wav_format(client):
-    r = _post(client, {"model": "kokoro", "input": "hi", "response_format": "mp3"})
+def test_rejects_unsupported_format(client):
+    r = _post(client, {"model": "kokoro", "input": "hi", "response_format": "aac"})
     assert r.status_code == 400
-    assert "wav" in r.json()["detail"].lower()
+    assert "mp3" in r.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("response_format", "media_type"),
+    [("mp3", "audio/mpeg"), ("opus", "audio/ogg"), ("flac", "audio/flac"), ("wav", "audio/wav"), ("pcm", "audio/pcm")],
+)
+def test_returns_requested_format(client, monkeypatch, response_format, media_type):
+    import threading
+
+    synthesized = []
+    monkeypatch.setattr(tts_routes, "report_usage_event_task", lambda usage: None)
+    monkeypatch.setattr(tts_routes.tts_manager, "acquire", lambda model: (None, threading.Lock()))
+    monkeypatch.setattr(tts_routes.tts_manager, "release", lambda model: None)
+    monkeypatch.setattr(tts_routes, "synthesize", lambda *args: synthesized.append(args[-1]) or b"audio")
+
+    r = _post(client, {"model": "kokoro", "input": "hi", "response_format": response_format})
+    assert r.status_code == 200
+    assert r.headers["content-type"] == media_type
+    assert synthesized == [response_format]
 
 
 def test_rejects_out_of_range_speed(client):
@@ -61,7 +80,7 @@ def test_usage_report_carries_x402_payment(client, monkeypatch):
     monkeypatch.setattr(tts_routes, "report_usage_event_task", _report)
     monkeypatch.setattr(tts_routes.tts_manager, "acquire", lambda model: (None, __import__("threading").Lock()))
     monkeypatch.setattr(tts_routes.tts_manager, "release", lambda model: None)
-    monkeypatch.setattr(tts_routes, "synthesize_wav", lambda *args: b"RIFF")
+    monkeypatch.setattr(tts_routes, "synthesize", lambda *args: b"RIFF")
 
     r = client.post(
         "/v1/audio/speech",
@@ -90,7 +109,7 @@ def test_synthesis_always_runs_on_the_same_thread(client, monkeypatch):
     monkeypatch.setattr(tts_routes, "report_usage_event_task", lambda usage: None)
     monkeypatch.setattr(tts_routes.tts_manager, "acquire", lambda model: (None, threading.Lock()))
     monkeypatch.setattr(tts_routes.tts_manager, "release", lambda model: None)
-    monkeypatch.setattr(tts_routes, "synthesize_wav", _synth)
+    monkeypatch.setattr(tts_routes, "synthesize", _synth)
 
     with ThreadPoolExecutor(8) as pool:
         codes = list(pool.map(lambda _: _post(client, {"model": "kokoro", "input": "hello"}).status_code, range(8)))
