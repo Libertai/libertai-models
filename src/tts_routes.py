@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from src.api_keys import check_api_key, require_api_key
 from src.config import AudioModelConfig, config
 from src.interfaces.usage import AudioUsage, AudioUsageFullData, UserContext
-from src.tts_generation import TTSModelManager, synthesize_wav
+from src.tts_generation import AUDIO_FORMATS, TTSModelManager, synthesize
 from src.usage import report_usage_event_task
 
 router = APIRouter(tags=["Audio"])
@@ -49,10 +49,10 @@ def _validate(body: SpeechRequest) -> AudioModelConfig:
         raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="input cannot be empty")
     if len(body.input) > MAX_INPUT_CHARS:
         raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=f"input exceeds {MAX_INPUT_CHARS} characters")
-    if body.response_format != "wav":
+    if body.response_format not in AUDIO_FORMATS:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST,
-            detail=f"response_format '{body.response_format}' not supported; only 'wav' is available",
+            detail=f"response_format '{body.response_format}' not supported; use one of: {', '.join(AUDIO_FORMATS)}",
         )
     if not (MIN_SPEED <= body.speed <= MAX_SPEED):
         raise HTTPException(
@@ -98,15 +98,15 @@ async def create_speech(
         pipeline, inference_lock = tts_manager.acquire(body.model)
         try:
             with inference_lock:
-                return synthesize_wav(pipeline, body.input, voice, body.speed)
+                return synthesize(pipeline, body.input, voice, body.speed, body.response_format)
         finally:
             tts_manager.release(body.model)
 
     loop = asyncio.get_running_loop()
     try:
-        wav_bytes = await loop.run_in_executor(_tts_executor, _blocking)
+        audio = await loop.run_in_executor(_tts_executor, _blocking)
     except Exception as e:
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail=f"TTS synthesis failed: {e!s}")
 
     _track_usage(token, body.model, len(body.input), raw_request, background_tasks)
-    return Response(content=wav_bytes, media_type="audio/wav")
+    return Response(content=audio, media_type=AUDIO_FORMATS[body.response_format][2])

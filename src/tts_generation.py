@@ -96,9 +96,29 @@ class TTSModelManager:
 
 SAMPLE_RATE = 24000
 
+# OpenAI response_format -> (libsndfile format, subtype, media type). pcm is OpenAI's raw
+# 24kHz 16-bit signed little-endian; opus must be at a rate Opus supports (24kHz is).
+AUDIO_FORMATS: dict[str, tuple[str, str, str]] = {
+    "mp3": ("MP3", "MPEG_LAYER_III", "audio/mpeg"),
+    "opus": ("OGG", "OPUS", "audio/ogg"),
+    "flac": ("FLAC", "PCM_16", "audio/flac"),
+    "wav": ("WAV", "PCM_16", "audio/wav"),
+    "pcm": ("RAW", "PCM_16", "audio/pcm"),
+}
 
-def synthesize_wav(pipeline: Any, text: str, voice: str, speed: float) -> bytes:
-    """Run Kokoro and return WAV bytes (24kHz mono).
+
+def encode_audio(waveform: Any, response_format: str) -> bytes:
+    """Encode a 24kHz mono float waveform in one of AUDIO_FORMATS."""
+    file_format, subtype, _media_type = AUDIO_FORMATS[response_format]
+    # libsndfile rejects an explicit endianness for every container but RAW
+    endian = "LITTLE" if file_format == "RAW" else None
+    buf = io.BytesIO()
+    sf.write(buf, waveform, SAMPLE_RATE, format=file_format, subtype=subtype, endian=endian)
+    return buf.getvalue()
+
+
+def synthesize(pipeline: Any, text: str, voice: str, speed: float, response_format: str) -> bytes:
+    """Run Kokoro and return the audio (24kHz mono) encoded as response_format.
 
     Verified shape (Phase 0, kokoro 0.9.4): each yielded Result is
     (graphemes: str, phonemes: str, audio: torch.Tensor) at 24kHz.
@@ -108,8 +128,4 @@ def synthesize_wav(pipeline: Any, text: str, voice: str, speed: float) -> bytes:
         segments.append(np.asarray(audio, dtype=np.float32))
     if not segments:
         raise RuntimeError("Kokoro produced no audio")
-    waveform = np.concatenate(segments)
-    buf = io.BytesIO()
-    sf.write(buf, waveform, SAMPLE_RATE, format="WAV")
-    buf.seek(0)
-    return buf.read()
+    return encode_audio(np.concatenate(segments), response_format)
