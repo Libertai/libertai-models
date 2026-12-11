@@ -38,3 +38,18 @@ def test_check_unknown_key_401_legacy_shape():
     resp = check_api_key("nope")
     assert resp.status_code == 401
     assert json.loads(resp.body) == {"detail": "Invalid API key"}
+
+
+def test_apply_payload_priorities():
+    apply_key_payload({"keys": ["a", "b"], "priorities": {"a": -1, "b": 1, "bad": "x", "flag": True}})
+    assert KeysManager().priority("a") == -1
+    assert KeysManager().priority("b") == 1
+    assert KeysManager().priority("bad") == 0
+    assert KeysManager().priority("flag") == 0
+    assert KeysManager().priority("unknown") == 0
+
+
+def test_apply_payload_without_priorities_clears_stale_entries():
+    KeysManager().reset_keys({"a"}, priorities={"a": -1})
+    apply_key_payload({"keys": ["a"]})
+    assert KeysManager().priority("a") == 0

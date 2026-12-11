@@ -47,6 +47,9 @@ client = httpx.AsyncClient(timeout=timeout, limits=limits)
 # OpenAI completion paths that get stream_options.include_usage injected (llama.cpp
 # ignores the field). Kept separate from IMAGE_INLINE_PATHS on purpose.
 STREAM_USAGE_PATHS = ("v1/chat/completions", "v1/completions")
+# Paths whose vLLM request schema reads `priority`. A client-sent value is always dropped
+# so nobody can jump the queue; vLLM's Anthropic /v1/messages ignores the field.
+PRIORITY_PATHS = ("v1/chat/completions", "v1/completions", "completions", "v1/responses", "v1/embeddings")
 
 # Register image model configs with the manager
 _image_manager = ImageModelManager()
@@ -196,7 +199,8 @@ async def proxy_request(
     # pydantic model, so request.json() is cached), mutate, re-serialize once.
     want_inline = full_path in IMAGE_INLINE_PATHS
     want_stream_usage = full_path in STREAM_USAGE_PATHS
-    if want_inline or want_stream_usage:
+    want_priority = full_path in PRIORITY_PATHS
+    if want_inline or want_stream_usage or want_priority:
         try:
             body_json = await request.json()
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -226,6 +230,15 @@ async def proxy_request(
                     stream_options["include_usage"] = True
                     body_json["stream_options"] = stream_options
                     body_changed = True
+            if want_priority:
+                if "priority" in body_json:
+                    del body_json["priority"]
+                    body_changed = True
+                if model_name in config.PRIORITY_SCHEDULING_MODELS:
+                    priority = KeysManager().priority(token)
+                    if priority != 0:
+                        body_json["priority"] = priority
+                        body_changed = True
             if body_changed:
                 body = json.dumps(body_json).encode()
                 headers.pop("content-length", None)

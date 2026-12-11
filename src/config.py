@@ -52,12 +52,18 @@ class _Config:
     BACKEND_URL: str
     MODEL_CONFIGS: dict[str, ModelConfig]
     API_PUBLIC_KEY: str
+    # Models whose vLLM runs with --scheduling-policy priority. Only these get a
+    # per-key `priority` injected: vLLM's default fcfs policy may reject a non-zero one.
+    PRIORITY_SCHEDULING_MODELS: set[str]
 
     def __init__(self):
         load_dotenv()
 
         self.BACKEND_URL = os.getenv("BACKEND_URL")
         self.API_PUBLIC_KEY = os.getenv("API_PUBLIC_KEY")
+        self.PRIORITY_SCHEDULING_MODELS = {
+            name.strip() for name in os.getenv("PRIORITY_SCHEDULING_MODELS", "").split(",") if name.strip()
+        }
 
         # Load model configurations from model names in environment variable
         model_names = os.getenv("MODELS", "").split(",")

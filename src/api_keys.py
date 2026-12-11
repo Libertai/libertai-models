@@ -15,16 +15,27 @@ class KeysManager:
     keys: ClassVar[set[str]] = set()
     # key -> {"reason": str, "message": str} for real-but-unusable keys (limits/credits/disabled)
     invalid_keys: ClassVar[dict[str, dict]] = {}
+    # key -> vLLM priority (lower runs first); absent keys run at vLLM's default 0
+    priorities: ClassVar[dict[str, int]] = {}
 
     def __new__(cls, *args, **kwargs):
         if not cls._instance:
             cls._instance = super().__new__(cls, *args, **kwargs)
         return cls._instance
 
-    def reset_keys(self, new_keys: set[str], invalid_keys: dict[str, dict] | None = None):
-        # singleton: reassign via the class, not self, since keys/invalid_keys are ClassVars
+    def reset_keys(
+        self,
+        new_keys: set[str],
+        invalid_keys: dict[str, dict] | None = None,
+        priorities: dict[str, int] | None = None,
+    ):
+        # singleton: reassign via the class, not self, since these are ClassVars
         KeysManager.keys = new_keys
         KeysManager.invalid_keys = invalid_keys or {}
+        KeysManager.priorities = priorities or {}
+
+    def priority(self, key: str) -> int:
+        return self.priorities.get(key, 0)
 
     def key_exists(self, key):
         return key in self.keys
@@ -42,7 +53,12 @@ def apply_key_payload(decrypted_data: dict) -> int:
     """Update the KeysManager from a decrypted distribution payload; returns valid-key count."""
     keys = decrypted_data.get("keys", [])
     invalid_keys = decrypted_data.get("invalid_keys") or {}
-    KeysManager().reset_keys(set(keys), dict(invalid_keys))
+    priorities = {
+        key: value
+        for key, value in (decrypted_data.get("priorities") or {}).items()
+        if isinstance(value, int) and not isinstance(value, bool)
+    }
+    KeysManager().reset_keys(set(keys), dict(invalid_keys), priorities)
     return len(keys)
 
 
