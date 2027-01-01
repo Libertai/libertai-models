@@ -223,10 +223,12 @@ async def proxy_request(
                     inlined = False
                 body_changed = body_changed or inlined
             # stream_options injection is llama.cpp-safe (it ignores the field) and
-            # stays gated to the OpenAI completion paths only.
-            if want_stream_usage and body_json.get("stream") is True:
+            # stays gated to the OpenAI completion paths only. vLLM coerces both fields
+            # leniently (1, "true", "off"...): any truthy `stream` may stream, and only a
+            # real True `include_usage` is certain to return usage.
+            if want_stream_usage and body_json.get("stream"):
                 stream_options = body_json.get("stream_options") or {}
-                if not stream_options.get("include_usage"):
+                if isinstance(stream_options, dict) and stream_options.get("include_usage") is not True:
                     stream_options["include_usage"] = True
                     body_json["stream_options"] = stream_options
                     body_changed = True
