@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from http import HTTPStatus
@@ -20,6 +21,7 @@ from src.config import (
 from src.image_fetch import IMAGE_INLINE_PATHS, aclose_client, inline_remote_images
 from src.image_generation import ImageModelManager
 from src.interfaces.usage import TextUsageFullData, UserContext
+from src.stream_usage import StreamUsageTracker
 from src.tts_generation import TTSModelManager
 from src.usage import extract_usage_info, extract_usage_info_from_raw, report_usage_event_task
 
@@ -44,12 +46,20 @@ class ProxyRequest(BaseModel):
 
 client = httpx.AsyncClient(timeout=timeout, limits=limits)
 
-# OpenAI completion paths that get stream_options.include_usage injected (llama.cpp
-# ignores the field). Kept separate from IMAGE_INLINE_PATHS on purpose.
+# OpenAI completion paths that get usage reporting injected in stream_options (llama.cpp
+# ignores the fields). Kept separate from IMAGE_INLINE_PATHS on purpose.
 STREAM_USAGE_PATHS = ("v1/chat/completions", "v1/completions")
 # Paths whose vLLM request schema reads `priority`. A client-sent value is always dropped
 # so nobody can jump the queue; vLLM's Anthropic /v1/messages ignores the field.
 PRIORITY_PATHS = ("v1/chat/completions", "v1/completions", "completions", "v1/responses", "v1/embeddings")
+
+
+def _choices_per_prompt(body: dict) -> int:
+    try:
+        return max(int(body.get("n") or 1), 1)
+    except (TypeError, ValueError, OverflowError):
+        return 1
+
 
 # Register image model configs with the manager
 _image_manager = ImageModelManager()
@@ -194,12 +204,14 @@ async def proxy_request(
     headers.pop("host", None)
 
     # Two body rewrites can apply: inline remote image URLs (fetch + base64) so vLLM
-    # never fetches them itself, and inject stream_options.include_usage so streaming
-    # usage accounting works. Parse once (FastAPI already parsed the body for the
-    # pydantic model, so request.json() is cached), mutate, re-serialize once.
+    # never fetches them itself, and inject stream_options so streaming usage accounting
+    # works, including for streams the client leaves early. Parse once (FastAPI already
+    # parsed the body for the pydantic model, so request.json() is cached), mutate,
+    # re-serialize once.
     want_inline = full_path in IMAGE_INLINE_PATHS
     want_stream_usage = full_path in STREAM_USAGE_PATHS
     want_priority = full_path in PRIORITY_PATHS
+    usage_tracker: StreamUsageTracker | None = None
     if want_inline or want_stream_usage or want_priority:
         try:
             body_json = await request.json()
@@ -228,10 +240,16 @@ async def proxy_request(
             # real True `include_usage` is certain to return usage.
             if want_stream_usage and body_json.get("stream"):
                 stream_options = body_json.get("stream_options") or {}
-                if isinstance(stream_options, dict) and stream_options.get("include_usage") is not True:
-                    stream_options["include_usage"] = True
-                    body_json["stream_options"] = stream_options
-                    body_changed = True
+                if isinstance(stream_options, dict):
+                    usage_tracker = StreamUsageTracker(
+                        strip=stream_options.get("continuous_usage_stats") is not True,
+                        choices_per_prompt=_choices_per_prompt(body_json),
+                    )
+                    for option in ("include_usage", "continuous_usage_stats"):
+                        if stream_options.get(option) is not True:
+                            stream_options[option] = True
+                            body_json["stream_options"] = stream_options
+                            body_changed = True
             if want_priority:
                 if "priority" in body_json:
                     del body_json["priority"]
@@ -280,19 +298,29 @@ async def proxy_request(
 
             async def generate_chunks():
                 full_response_buffer = b""  # Buffer to collect all chunks
+                client_left = False
                 try:
                     async for chunk in response.aiter_bytes():
-                        yield chunk
                         full_response_buffer += chunk
+                        if usage_tracker is not None:
+                            chunk = usage_tracker.feed(chunk)
+                        if chunk:
+                            yield chunk
+                    if usage_tracker is not None and (rest := usage_tracker.flush()):
+                        yield rest
+                except (asyncio.CancelledError, GeneratorExit):
+                    client_left = True
+                    raise
                 finally:
                     await response.aclose()
-                    if background_tasks:
+                    if usage_tracker is not None and usage_tracker.failed:
+                        logger.warning("stream failed upstream, usage not reported")
+                    elif background_tasks:
                         try:
-                            # Pass the full accumulated buffer to the extraction function
-                            usage_data = TextUsageFullData(
-                                **user_context.model_dump(),
-                                **extract_usage_info_from_raw(full_response_buffer, user_context).model_dump(),
-                            )
+                            usage = usage_tracker.interrupted_usage() if usage_tracker and client_left else None
+                            if usage is None:
+                                usage = extract_usage_info_from_raw(full_response_buffer, user_context)
+                            usage_data = TextUsageFullData(**user_context.model_dump(), **usage.model_dump())
                             background_tasks.add_task(report_usage_event_task, usage_data)
                         except Exception:
                             logger.exception("streaming usage extraction failed")
